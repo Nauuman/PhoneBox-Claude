@@ -1,0 +1,131 @@
+name: release-windows
+
+# Builds the Windows agent (win-x64) and the Android app from this repository's own code and publishes them as a
+# GitHub release in this repository, in the layout setup.ps1 expects (zip + APK + SHA256SUMS + provenance).
+#
+# Run it from Actions > release-windows > Run workflow. No secrets are required:
+# - The APK is signed with the Android key from these secrets when they exist (PHONEBOX_KEYSTORE_BASE64,
+#   PHONEBOX_STORE_PASSWORD, PHONEBOX_KEY_ALIAS, PHONEBOX_KEY_PASSWORD); otherwise with a throwaway debug key.
+#   With the debug key, each release has a different key, so updating the phone app means uninstalling it first.
+# - PhoneBoxAgent.exe is not code-signed, so Windows SmartScreen will warn on first start.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-windows
+  cancel-in-progress: false
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: v
+        name: Read the version
+        run: |
+          v=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' agent/PhoneBox.Agent/PhoneBox.Agent.csproj | head -n1)
+          if git ls-remote --exit-code --tags origin "refs/tags/v$v" >/dev/null; then echo "::error::v$v is already released; bump the version first"; exit 1; fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  apk:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+          cache: gradle
+      - name: Signing key (optional)
+        env:
+          KEYSTORE: ${{ secrets.PHONEBOX_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE" ]; then echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          else echo "::warning::no PHONEBOX_KEYSTORE_BASE64 secret: the APK is signed with a throwaway debug key"; fi
+      - name: Build the release APK
+        working-directory: android
+        env:
+          PHONEBOX_STORE_FILE: ${{ runner.temp }}/release.keystore
+          PHONEBOX_STORE_PASSWORD: ${{ secrets.PHONEBOX_STORE_PASSWORD }}
+          PHONEBOX_KEY_ALIAS: ${{ secrets.PHONEBOX_KEY_ALIAS }}
+          PHONEBOX_KEY_PASSWORD: ${{ secrets.PHONEBOX_KEY_PASSWORD }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --console=plain
+          mkdir -p ../dist
+          cp app/build/outputs/apk/release/app-release.apk "../dist/PhoneBox-${{ needs.version.outputs.version }}.apk"
+      - name: Remove the signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-apk
+          path: dist/
+
+  agent:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 10.0.x
+      - name: Publish (self-contained, single file)
+        run: dotnet publish agent/PhoneBox.Agent -c Release -f net10.0-windows10.0.19041.0 -r win-x64 --self-contained true -p:PublishSingleFile=true -o out --nologo
+      - name: Smoke-test the published agent
+        shell: pwsh
+        run: |
+          python tools/smoke-agent.py out/PhoneBoxAgent.exe --version '${{ needs.version.outputs.version }}'
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Compress-Archive -Path out/* -DestinationPath "dist/PhoneBoxAgent-${{ needs.version.outputs.version }}-win-x64.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-agent-win-x64
+          path: dist/
+
+  publish:
+    needs: [version, apk, agent]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          pattern: release-*
+          merge-multiple: true
+      - name: Attest release artifacts
+        id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.apk
+            dist/*.zip
+      - name: Save the provenance bundle
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp "$BUNDLE" "dist/PhoneBox-${{ needs.version.outputs.version }}.intoto.jsonl"
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum * > "SHA256SUMS-${{ needs.version.outputs.version }}.txt"
+          cat "SHA256SUMS-${{ needs.version.outputs.version }}.txt"
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${{ needs.version.outputs.version }}"
+          gh release create "v$v" dist/* --repo "${{ github.repository }}" --title "PhoneBox $v (Windows build)" \
+            --notes "Built by this repository's release-windows workflow from commit ${{ github.sha }}." --target "${{ github.sha }}"
